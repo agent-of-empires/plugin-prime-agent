@@ -1,0 +1,11 @@
+id = "agent-of-empires.prime-agent"
+name = "Prime Agent Integration"
+version = "0.1.0"
+api_version = 21
+description = "Launch Prime Agent in new local Terminal sessions. AoE continues to provide native Prime status and lifecycle handling."
+
+[[agent_integrations]]
+tool = "prime-agent"
+command = "prime-agent"
+
+[agent_integrations.launch]

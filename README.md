@@ -1,6 +1,8 @@
 # Prime Agent integration for Agent of Empires
 
-This repository is being prepared for [AoE #7560](https://github.com/agent-of-empires/agent-of-empires/issues/7560). It is not installable yet. The first release must let an approved plugin supply host Terminal launch and status under the existing `prime-agent` tool ID. AoE retains native ACP, Sandbox, conversation capture, managed resume, and fork.
+This plugin lets an approved declaration launch an installed `prime-agent` executable in new host Terminal sessions and restart sessions it already owns. The tool ID remains `prime-agent`. Without an active, approved plugin, AoE uses its built-in launch. AoE still provides Prime status and pane readiness, native ACP and sandbox handling, conversation capture, explicit resume, and fork.
+
+Official installation requires an AoE build that includes both [the host integration](https://github.com/agent-of-empires/agent-of-empires/pull/7860) and a Featured pin for this plugin release. Prime Agent itself must already be on the launch PATH. See [AoE #7560](https://github.com/agent-of-empires/agent-of-empires/issues/7560) for distribution status.
 
 ## Native smoke
 
