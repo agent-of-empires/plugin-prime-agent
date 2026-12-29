@@ -31,11 +31,16 @@ jobs:
             echo "Release tag $RELEASE_TAG must have the stable format vX.Y.Z." >&2
             exit 1
           fi
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("aoe-plugin.toml", "rb"))["version"])')
-          if [[ "$RELEASE_TAG" != "v$version" ]]; then
-            echo "Release tag $RELEASE_TAG does not match manifest version $version." >&2
-            exit 1
-          fi
+          python3 - "$RELEASE_TAG" <<'PY'
+          import sys
+          import tomllib
+
+          tag = sys.argv[1]
+          with open("aoe-plugin.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["version"]
+          if tag != f"v{version}":
+              raise SystemExit(f"Release tag {tag} does not match manifest version {version!r}.")
+          PY
           name="plugin-prime-agent-$RELEASE_TAG"
           git archive --format=tar.gz --prefix="$name/" -o "$name.tar.gz" HEAD
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
