@@ -1,29 +1,42 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release to retry
+        type: string
+        required: true
 
 permissions:
   contents: read
 
-jobs:
-  smoke:
-    uses: ./.github/workflows/checks.yml
+concurrency:
+  group: publish-${{ inputs.tag }}
+  cancel-in-progress: false
 
-  publish:
-    needs: smoke
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  resolve:
+    name: Resolve draft release
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    env:
-      RELEASE_TAG: ${{ github.ref_name }}
+    outputs:
+      sha: ${{ steps.draft.outputs.sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Build source archive
+      - name: Resolve the draft's commit
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           number='(0|[1-9][0-9]*)'
@@ -31,6 +44,36 @@ jobs:
             echo "Release tag $RELEASE_TAG must have the stable format vX.Y.Z." >&2
             exit 1
           fi
+          sha=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,targetCommitish \
+            --jq 'select(.isDraft and (.isPrerelease | not)).targetCommitish')
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Expected a stable draft release pinned to a commit for $RELEASE_TAG." >&2
+            exit 1
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: resolve
+    uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  publish:
+    needs: [resolve, smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+      - name: Build source archive
+        run: |
+          set -euo pipefail
           python3 - "$RELEASE_TAG" <<'PY'
           import sys
           import tomllib
@@ -55,10 +98,12 @@ jobs:
             $2 == ref "^{}" { peeled = $1 }
             END { print (peeled != "" ? peeled : tag) }
           ')
-          if [[ "$remote_commit" != "$GITHUB_SHA" ]]; then
-            echo "Release tag $RELEASE_TAG no longer points to the tested commit." >&2
+          draft_commit=$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish \
+            --jq 'select(.isDraft).targetCommitish')
+          if [[ "$remote_commit" != "$RELEASE_SHA" || "$draft_commit" != "$RELEASE_SHA" ]]; then
+            echo "The tag and draft must still point to the tested commit for $RELEASE_TAG." >&2
             exit 1
           fi
           name="plugin-prime-agent-$RELEASE_TAG"
-          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --generate-notes \
-            "$name.tar.gz" "$name.tar.gz.sha256"
+          gh release upload "$RELEASE_TAG" "$name.tar.gz" "$name.tar.gz.sha256" --clobber
+          gh release edit "$RELEASE_TAG" --verify-tag --draft=false

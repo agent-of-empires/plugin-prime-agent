@@ -18,12 +18,17 @@ The smoke checks that the native daemon reports exactly one attached, idle root 
 
 ## Releasing
 
-Update the manifest version and changelog, merge the change, then tag that
-commit with a matching `vX.Y.Z` tag. Do not move release tags.
-GitHub Actions validates the manifest against AoE and runs the native smoke
-before publishing a source archive and its SHA-256 checksum. The archive does
-not bundle the Prime Agent executable. Official installation still requires an
-AoE Featured pin for that release.
+Release Please opens a PR with the next version and changelog. If GitHub
+requests approval to run the bot's checks, select **Approve workflows to run**
+on the latest commit. Review the version and changelog, then merge after CI passes.
+
+The merge creates a `vX.Y.Z` tag and a draft release. GitHub Actions validates
+the manifest and runs the native smoke on that commit. It adds a source archive
+and SHA-256 checksum before publishing the draft. To retry an unpublished draft,
+run `gh workflow run release.yml --ref main -f tag=vX.Y.Z`. Do not move release tags.
+
+The archive does not bundle the Prime Agent executable. Official installation
+still requires an AoE Featured pin for that release.
 
 ## License
 
