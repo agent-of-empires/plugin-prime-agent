@@ -26,6 +26,8 @@ The merge creates a `vX.Y.Z` tag and a draft release. GitHub Actions validates
 the manifest and runs the native smoke on that commit. It adds a source archive
 and SHA-256 checksum before publishing the draft. To retry an unpublished draft,
 run `gh workflow run release.yml --ref main -f tag=vX.Y.Z`. Do not move release tags.
+If GitHub refuses to publish an older draft after workflow files changed on
+`main`, leave it unpublished and ask a maintainer to review the pinned release.
 
 The archive does not bundle the Prime Agent executable. Official installation
 still requires an AoE Featured pin for that release.
