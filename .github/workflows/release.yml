@@ -32,6 +32,7 @@ jobs:
       contents: write
     outputs:
       sha: ${{ steps.draft.outputs.sha }}
+      id: ${{ steps.draft.outputs.id }}
     steps:
       - name: Resolve the draft's commit
         id: draft
@@ -44,14 +45,15 @@ jobs:
             echo "Release tag $RELEASE_TAG must have the stable format vX.Y.Z." >&2
             exit 1
           fi
-          sha=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,isPrerelease,targetCommitish \
-            --jq 'select(.isDraft and (.isPrerelease | not)).targetCommitish')
-          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json databaseId,isDraft,isPrerelease,targetCommitish \
+            --jq 'select(.isDraft and (.isPrerelease | not)) | [.databaseId, .targetCommitish] | @tsv')
+          read -r id sha <<< "$release"
+          if [[ ! "$id" =~ ^[0-9]+$ || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Expected a stable draft release pinned to a commit for $RELEASE_TAG." >&2
             exit 1
           fi
-          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'id=%s\nsha=%s\n' "$id" "$sha" >> "$GITHUB_OUTPUT"
 
   smoke:
     needs: resolve
@@ -66,6 +68,7 @@ jobs:
       contents: write
     env:
       RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+      RELEASE_ID: ${{ needs.resolve.outputs.id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -92,18 +95,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          archive="plugin-prime-agent-$RELEASE_TAG.tar.gz"
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
           ref="refs/tags/$RELEASE_TAG"
-          remote_commit=$(git ls-remote --exit-code origin "$ref" "${ref}^{}" | awk -v ref="$ref" '
-            $2 == ref { tag = $1 }
-            $2 == ref "^{}" { peeled = $1 }
-            END { print (peeled != "" ? peeled : tag) }
-          ')
-          draft_commit=$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish \
-            --jq 'select(.isDraft).targetCommitish')
-          if [[ "$remote_commit" != "$RELEASE_SHA" || "$draft_commit" != "$RELEASE_SHA" ]]; then
-            echo "The tag and draft must still point to the tested commit for $RELEASE_TAG." >&2
-            exit 1
-          fi
-          name="plugin-prime-agent-$RELEASE_TAG"
-          gh release upload "$RELEASE_TAG" "$name.tar.gz" "$name.tar.gz.sha256" --clobber
-          gh release edit "$RELEASE_TAG" --verify-tag --draft=false
+          verify_draft() {
+            local draft remote_commit
+            draft=$(gh api "$endpoint") || return
+            remote_commit=$(git ls-remote --exit-code origin "$ref" "${ref}^{}" | awk -v ref="$ref" '
+              $2 == ref { tag = $1 }
+              $2 == ref "^{}" { peeled = $1 }
+              END { print (peeled != "" ? peeled : tag) }
+            ') || return
+            if [[ "$remote_commit" != "$RELEASE_SHA" ]] || ! jq -e --arg tag "$RELEASE_TAG" \
+              --arg sha "$RELEASE_SHA" '.draft and (.prerelease | not) and .tag_name == $tag and .target_commitish == $sha' \
+              <<< "$draft" > /dev/null; then
+              echo "The tag and draft must still point to the tested commit for $RELEASE_TAG." >&2
+              return 1
+            fi
+            printf '%s\n' "$draft"
+          }
+
+          draft=$(verify_draft)
+          uploaded=()
+          for asset in "$archive" "$archive.sha256"; do
+            name=${asset##*/}
+            previous=$(jq -r --arg name "$name" '.assets[] | select(.name == $name).id' <<< "$draft")
+            if [[ -n "$previous" ]]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$previous"
+            fi
+            encoded=$(jq -nr --arg name "$name" '$name | @uri')
+            id=$(curl --fail-with-body --silent --show-error --request POST \
+              --header "Authorization: Bearer $GH_TOKEN" --header 'Content-Type: application/octet-stream' \
+              --data-binary "@$asset" "https://uploads.github.com/$endpoint/assets?name=$encoded" \
+              | jq -er 'select(.state == "uploaded").id')
+            uploaded+=("$id")
+          done
+          draft=$(verify_draft)
+          jq -e --args '.assets as $assets | all($ARGS.positional[]; . as $id |
+            any($assets[]; (.id | tostring) == $id and .state == "uploaded"))' "${uploaded[@]}" <<< "$draft" > /dev/null
+          # With the exact tag already present, this target does not create or move it.
+          gh api -X PATCH "$endpoint" -f target_commitish=main -F draft=false \
+            | jq -e --arg tag "$RELEASE_TAG" 'select((.draft | not) and .tag_name == $tag).html_url'
