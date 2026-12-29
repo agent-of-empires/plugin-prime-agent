@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    uses: ./.github/workflows/checks.yml
+
+  publish:
+    needs: smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build source archive
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          if [[ ! "$RELEASE_TAG" =~ ^v${number}\.${number}\.${number}$ ]]; then
+            echo "Release tag $RELEASE_TAG must have the stable format vX.Y.Z." >&2
+            exit 1
+          fi
+          python3 - "$RELEASE_TAG" <<'PY'
+          import sys
+          import tomllib
+
+          tag = sys.argv[1]
+          with open("aoe-plugin.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["version"]
+          if tag != f"v{version}":
+              raise SystemExit(f"Release tag {tag} does not match manifest version {version!r}.")
+          PY
+          name="plugin-prime-agent-$RELEASE_TAG"
+          git archive --format=tar.gz --prefix="$name/" -o "$name.tar.gz" HEAD
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$RELEASE_TAG"
+          remote_commit=$(git ls-remote --exit-code origin "$ref" "${ref}^{}" | awk -v ref="$ref" '
+            $2 == ref { tag = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled != "" ? peeled : tag) }
+          ')
+          if [[ "$remote_commit" != "$GITHUB_SHA" ]]; then
+            echo "Release tag $RELEASE_TAG no longer points to the tested commit." >&2
+            exit 1
+          fi
+          name="plugin-prime-agent-$RELEASE_TAG"
+          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --generate-notes \
+            "$name.tar.gz" "$name.tar.gz.sha256"

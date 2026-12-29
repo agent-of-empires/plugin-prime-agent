@@ -16,6 +16,15 @@ The smoke downloads the official [Prime Agent `v0.10.0` release](https://github.
 
 The smoke checks that the native daemon reports exactly one attached, idle root for the pane and stops reporting it as attached when the pane closes. It does not exercise AoE admission, plugin selection, or status consumption. The pin identifies one verified runtime, not a compatibility range.
 
+## Releasing
+
+Update the manifest version and changelog, merge the change, then tag that
+commit with a matching `vX.Y.Z` tag. Do not move release tags.
+GitHub Actions validates the manifest against AoE and runs the native smoke
+before publishing a source archive and its SHA-256 checksum. The archive does
+not bundle the Prime Agent executable. Official installation still requires an
+AoE Featured pin for that release.
+
 ## License
 
 MIT
