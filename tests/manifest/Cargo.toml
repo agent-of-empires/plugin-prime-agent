@@ -1,0 +1,9 @@
+[package]
+name = "plugin-prime-agent-manifest-test"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+# v1.31.0 is the first stable AoE release with the Prime host integration.
+aoe-plugin-api = { git = "https://github.com/agent-of-empires/agent-of-empires.git", rev = "62dcab2be4792f95fb0962d923c3cb81abe115ae" }

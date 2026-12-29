@@ -1,4 +1,5 @@
 .aoe-build/
+tests/manifest/target/
 
 .DS_Store
 .idea/
