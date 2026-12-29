@@ -1,0 +1,8 @@
+.aoe-build/
+
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*.log
