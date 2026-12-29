@@ -10,10 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  native-smoke:
-    name: Prime native smoke
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
+  manifest:
+    name: Validate manifest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -25,6 +24,15 @@ jobs:
           with open("aoe-plugin.toml", "rb") as manifest:
               tomllib.load(manifest)
           PY
+
+  native-smoke:
+    name: Prime native smoke
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Install smoke dependencies
         run: |
           sudo apt-get update
