@@ -6,6 +6,12 @@ on:
       tag:
         type: string
         required: true
+      release_id:
+        type: string
+        required: true
+      release_sha:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       tag:
@@ -24,11 +30,14 @@ env:
   RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
-  resolve:
-    name: Resolve draft release
-    if: github.ref == 'refs/heads/main'
+  resolve-retry:
+    name: Look up a manually retried draft
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.workflow_ref == format('{0}/.github/workflows/release.yml@refs/heads/main', github.repository)
     runs-on: ubuntu-latest
     permissions:
+      # Listing drafts requires push access. Automatic calls do not use this job.
       contents: write
     outputs:
       sha: ${{ steps.draft.outputs.sha }}
@@ -40,23 +49,68 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -ser --arg tag "$RELEASE_TAG" '
+              [ .[][] | select(.tag_name == $tag and .draft and (.prerelease | not)) ]
+              | select(length == 1) | .[0] | [.id, .target_commitish] | @tsv')
+          read -r id sha <<< "$release"
+          printf 'id=%s\nsha=%s\n' "$id" "$sha" >> "$GITHUB_OUTPUT"
+
+  resolve:
+    name: Verify the release commit before running project code
+    needs: resolve-retry
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.resolve-retry.result == 'success' || needs.resolve-retry.result == 'skipped')
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.verified.outputs.sha }}
+      id: ${{ steps.verified.outputs.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the tag, ancestry and workflow files
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CALL_ID: ${{ inputs.release_id }}
+          CALL_SHA: ${{ inputs.release_sha }}
+          RETRY_ID: ${{ needs.resolve-retry.outputs.id }}
+          RETRY_SHA: ${{ needs.resolve-retry.outputs.sha }}
+        run: |
+          set -euo pipefail
+          id=$CALL_ID
+          sha=$CALL_SHA
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+                "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" ]]; then
+            id=$RETRY_ID
+            sha=$RETRY_SHA
+          fi
           number='(0|[1-9][0-9]*)'
-          if [[ ! "$RELEASE_TAG" =~ ^v${number}\.${number}\.${number}$ ]]; then
-            echo "Release tag $RELEASE_TAG must have the stable format vX.Y.Z." >&2
+          if [[ ! "$RELEASE_TAG" =~ ^v${number}\.${number}\.${number}$ ||
+                ! "$id" =~ ^[1-9][0-9]*$ || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Expected a stable vX.Y.Z release, numeric draft ID and full commit SHA." >&2
             exit 1
           fi
-          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --json apiUrl,isDraft,isPrerelease,targetCommitish \
-            --jq 'select(.isDraft and (.isPrerelease | not)) | [(.apiUrl | split("/") | last), .targetCommitish] | @tsv')
-          read -r id sha <<< "$release"
-          if [[ ! "$id" =~ ^[0-9]+$ || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Expected a stable draft release pinned to a commit for $RELEASE_TAG." >&2
+          remote_commit=$(gh api -H 'Accept: application/vnd.github.sha' \
+            "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG")
+          if [[ "$remote_commit" != "$sha" ]] || ! git merge-base --is-ancestor "$sha" HEAD; then
+            echo "The release tag must point to the pinned commit on main." >&2
+            exit 1
+          fi
+          if ! git diff --quiet "$sha" HEAD -- .github/workflows; then
+            echo "Workflow files at the release commit differ from main. Leave the draft unpublished." >&2
             exit 1
           fi
           printf 'id=%s\nsha=%s\n' "$id" "$sha" >> "$GITHUB_OUTPUT"
 
   smoke:
     needs: resolve
+    permissions:
+      contents: read
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
@@ -64,6 +118,9 @@ jobs:
   publish:
     needs: [resolve, smoke]
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-stable-release
+      cancel-in-progress: false
     permissions:
       contents: write
     env:
@@ -72,23 +129,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_SHA }}
+          ref: refs/heads/main
+          fetch-depth: 0
           persist-credentials: false
-      - name: Build source archive
+      - name: Preflight and archive the tested commit
         run: |
           set -euo pipefail
-          python3 - "$RELEASE_TAG" <<'PY'
-          import sys
-          import tomllib
-
-          tag = sys.argv[1]
-          with open("aoe-plugin.toml", "rb") as manifest:
-              version = tomllib.load(manifest)["version"]
-          if tag != f"v{version}":
-              raise SystemExit(f"Release tag {tag} does not match manifest version {version!r}.")
-          PY
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" HEAD ||
+             ! git diff --quiet "$RELEASE_SHA" HEAD -- .github/workflows; then
+            echo "The tested commit must still be on main with matching workflow files." >&2
+            exit 1
+          fi
+          version=$(git show "$RELEASE_SHA:aoe-plugin.toml" \
+            | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["version"])')
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "The release tag does not match the manifest version." >&2
+            exit 1
+          fi
           name="plugin-prime-agent-$RELEASE_TAG"
-          git archive --format=tar.gz --prefix="$name/" -o "$name.tar.gz" HEAD
+          git archive --format=tar.gz --prefix="$name/" -o "$name.tar.gz" "$RELEASE_SHA"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: Publish release
         env:
@@ -103,32 +162,70 @@ jobs:
             remote_commit=$(gh api -H 'Accept: application/vnd.github.sha' \
               "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG") || return
             if [[ "$remote_commit" != "$RELEASE_SHA" ]] || ! jq -e --arg tag "$RELEASE_TAG" \
-              --arg sha "$RELEASE_SHA" '.draft and (.prerelease | not) and .tag_name == $tag and .target_commitish == $sha' \
-              <<< "$draft" > /dev/null; then
+              --arg sha "$RELEASE_SHA" --arg id "$RELEASE_ID" '
+                (.id | tostring) == $id and .draft and (.prerelease | not) and
+                .tag_name == $tag and .target_commitish == $sha
+              ' <<< "$draft" > /dev/null; then
               echo "The tag and draft must still point to the tested commit for $RELEASE_TAG." >&2
               return 1
             fi
-            printf '%s\n' "$draft"
           }
 
-          draft=$(verify_draft)
-          uploaded=()
+          list_assets() {
+            gh api --paginate "$endpoint/assets?per_page=100" | jq -s 'add // []'
+          }
+
+          verify_draft
+          archive_hash=$(sha256sum "$archive")
+          checksum_hash=$(sha256sum "$archive.sha256")
+          expected=$(jq -n --arg name "$archive" --arg archive "sha256:${archive_hash%% *}" \
+            --arg checksum "sha256:${checksum_hash%% *}" \
+            '{($name): $archive, ($name + ".sha256"): $checksum}')
+
+          assets=$(list_assets)
+          if ! jq -e --argjson expected "$expected" '
+            (map(.name) | length == (unique | length)) and
+            (map(.id) | length == (unique | length)) and
+            all(.[]; . as $asset | $expected[.name] as $digest |
+              $digest != null and .digest == $digest and .state == "uploaded" and
+              (.id | type == "number" and . > 0 and . == floor))
+          ' <<< "$assets" > /dev/null; then
+            echo "Draft has unexpected, duplicate, incomplete or mismatched assets. Leave it unpublished." >&2
+            exit 1
+          fi
+
+          ids='{}'
           for asset in "$archive" "$archive.sha256"; do
-            name=${asset##*/}
-            previous=$(jq -r --arg name "$name" '.assets[] | select(.name == $name).id' <<< "$draft")
-            if [[ -n "$previous" ]]; then
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$previous"
+            id=$(jq -r --arg name "$asset" '.[] | select(.name == $name).id' <<< "$assets")
+            if [[ -z "$id" ]]; then
+              encoded=$(jq -nr --arg name "$asset" '$name | @uri')
+              id=$(curl --fail-with-body --silent --show-error --request POST \
+                --header "Authorization: Bearer $GH_TOKEN" --header 'Content-Type: application/octet-stream' \
+                --data-binary "@$asset" "https://uploads.github.com/$endpoint/assets?name=$encoded" \
+                | jq -er --arg name "$asset" --argjson expected "$expected" '
+                  select(.name == $name and .state == "uploaded" and .digest == $expected[$name]) |
+                  .id | select(type == "number" and . > 0 and . == floor)')
             fi
-            encoded=$(jq -nr --arg name "$name" '$name | @uri')
-            id=$(curl --fail-with-body --silent --show-error --request POST \
-              --header "Authorization: Bearer $GH_TOKEN" --header 'Content-Type: application/octet-stream' \
-              --data-binary "@$asset" "https://uploads.github.com/$endpoint/assets?name=$encoded" \
-              | jq -er 'select(.state == "uploaded").id')
-            uploaded+=("$id")
+            ids=$(jq --arg name "$asset" --argjson id "$id" '. + {($name): $id}' <<< "$ids")
           done
-          draft=$(verify_draft)
-          jq -e --args '.assets as $assets | all($ARGS.positional[]; . as $id |
-            any($assets[]; (.id | tostring) == $id and .state == "uploaded"))' "${uploaded[@]}" <<< "$draft" > /dev/null
+
+          stable_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -r '.[] | select((.draft or .prerelease) | not) | .tag_name |
+              select(test("^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))')
+          newest=$(printf '%s\n' "$RELEASE_TAG" "$stable_tags" | LC_ALL=C sort -V | tail -n 1)
+          make_latest=false
+          if [[ "$newest" == "$RELEASE_TAG" ]]; then
+            make_latest=true
+          fi
+
+          assets=$(list_assets)
+          jq -e --argjson expected "$expected" --argjson ids "$ids" '
+            length == 2 and
+            (map(.name) | sort) == ($expected | keys) and
+            (map(.id) | unique | length) == 2 and
+            all(.[]; .id == $ids[.name] and .state == "uploaded" and .digest == $expected[.name])
+          ' <<< "$assets" > /dev/null
+          verify_draft
           gh api -X PATCH "$endpoint" -f tag_name="$RELEASE_TAG" \
-            -f target_commitish="$RELEASE_SHA" -F draft=false \
+            -f target_commitish="$RELEASE_SHA" -F draft=false -f make_latest="$make_latest" \
             | jq -e --arg tag "$RELEASE_TAG" 'select((.draft | not) and .tag_name == $tag).html_url'

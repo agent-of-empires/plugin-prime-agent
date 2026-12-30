@@ -25,7 +25,13 @@ on the latest commit. Review the version and changelog, then merge after CI pass
 The merge creates a `vX.Y.Z` tag and a draft release. GitHub Actions validates
 the manifest and runs the native smoke on that commit. It adds a source archive
 and SHA-256 checksum before publishing the draft. To retry an unpublished draft,
-run `gh workflow run release.yml --ref main -f tag=vX.Y.Z`. Do not move release tags.
+run `gh workflow run release.yml --ref main -f tag=vX.Y.Z`. A retry keeps assets
+that match the tested archive and checksum. Unexpected or mismatched assets
+block publication; ask a maintainer to review the draft.
+
+Before using these workflows, administrators must restrict updates and deletions
+of `v*` tags, including bypass access that could move a tag during publication.
+Release Please needs permission to create new release tags.
 
 If Release Please fails before creating a draft, fix the failure and rerun
 **Release Please** from `main` (`gh workflow run release-please.yml --ref main`).
@@ -33,8 +39,8 @@ Use `release.yml` only after a draft exists. If a tag exists but the draft
 cannot be recovered, leave the tag unchanged and ask a maintainer to recover
 the draft for that exact commit.
 
-If GitHub refuses to publish an older draft after workflow files changed on
-`main`, leave it unpublished and ask a maintainer to review the pinned release.
+If workflow files at the draft commit differ from `main`, leave the draft
+unpublished and ask a maintainer to review the pinned release.
 
 The archive does not bundle the Prime Agent executable. Official installation
 still requires an AoE Featured pin for that release.
